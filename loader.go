@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"sync"
@@ -34,6 +35,9 @@ type Loader struct {
 	progressEnabled bool
 	progressOut     io.Writer
 	progressEvery   time.Duration
+	once            sync.Once
+	done            chan struct{}
+	finished        atomic.Bool
 }
 
 func NewLoader(limit int, duration time.Duration, opts ...Option) *Loader {
@@ -48,6 +52,7 @@ func NewLoader(limit int, duration time.Duration, opts ...Option) *Loader {
 		measureWindow: 1 * time.Second,
 		progressOut:   os.Stdout,
 		progressEvery: 200 * time.Millisecond,
+		done:          make(chan struct{}),
 	}
 	for _, opt := range opts {
 		opt(l)
@@ -60,7 +65,7 @@ var ErrDone = errors.New("done")
 func ProcessChannel[T any](
 	ctx context.Context,
 	loader *Loader,
-	load func(ctx context.Context) (T, error),       // returns next item
+	load func(ctx context.Context) (T, error), // returns next item
 	process func(ctx context.Context, data T) error, // does the side effect
 ) error {
 	ctx, cancel := context.WithCancel(ctx)
@@ -68,25 +73,43 @@ func ProcessChannel[T any](
 
 	c := make(chan T, 100)
 	errCh := make(chan error, 1)
-
+	go func() {
+		<-loader.done
+		close(c)
+		cancel()
+		errCh <- nil
+		close(errCh)
+	}()
 	// Producer
 	go func() {
-		defer close(c)
 		for {
 			v, err := load(ctx)
 			if err != nil {
 				// ErrDone means graceful completion.
 				if errors.Is(err, ErrDone) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					errCh <- nil
+					select {
+					case errCh <- nil:
+					default:
+						slog.Error("context is canceled")
+					}
 				} else {
-					errCh <- err
+					select {
+					case errCh <- err:
+					default:
+						slog.Error("context is canceled")
+					}
 				}
 				return
 			}
 
 			select {
 			case <-ctx.Done():
-				errCh <- ctx.Err()
+				select {
+				case errCh <- ctx.Err():
+				default:
+					slog.Error("context is canceled")
+				}
+
 				return
 			case c <- v:
 			}
@@ -108,7 +131,13 @@ func ProcessChannel[T any](
 	})
 
 	// Return producer error (or nil)
-	return <-errCh
+	select {
+	case err := <-errCh:
+		return err
+	default:
+
+	}
+	return nil
 }
 
 func ProcessStream[T any](
@@ -122,9 +151,12 @@ func ProcessStream[T any](
 
 	c := make(chan T, 100)
 	errCh := make(chan error, 1)
-
 	go func() {
-		defer close(c)
+		<-loader.done
+		close(c)
+		cancel()
+	}()
+	go func() {
 		if err := load(ctx, c); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			errCh <- err
 			return
@@ -148,7 +180,16 @@ func ProcessStream[T any](
 		}
 	})
 
-	return <-errCh
+	select {
+	case err := <-errCh:
+		return err
+	default:
+
+	}
+	return nil
+}
+func (l *Loader) Done() chan struct{} {
+	return l.done
 }
 
 // Process repeatedly calls run(ctx) under a global rate limit.
@@ -160,7 +201,9 @@ func (l *Loader) Process(ctx context.Context, run func(ctx context.Context)) {
 	if run == nil {
 		return
 	}
-
+	if l.finished.Load() {
+		return
+	}
 	start := time.Now()
 	var deadline time.Time
 	if l.duration > 0 {
@@ -185,6 +228,7 @@ func (l *Loader) Process(ctx context.Context, run func(ctx context.Context)) {
 		if l.msgSendLimit > 0 && calls.Load() >= l.msgSendLimit {
 			return true
 		}
+
 		return false
 	}
 
@@ -192,7 +236,14 @@ func (l *Loader) Process(ctx context.Context, run func(ctx context.Context)) {
 	worker := func() {
 		activeWorkers.Add(1)
 		defer activeWorkers.Add(-1)
+		defer func() {
+			sync.OnceFunc(func() {
+				l.finished.Store(true)
+				l.done <- struct{}{}
+			},
+			)
 
+		}()
 		for {
 			if shouldStop() {
 				return
@@ -226,6 +277,9 @@ func (l *Loader) Process(ctx context.Context, run func(ctx context.Context)) {
 
 	// Start with 1 worker
 	startWorker := func() {
+		if l.finished.Load() {
+			return
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
