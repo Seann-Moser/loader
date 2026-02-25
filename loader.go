@@ -42,8 +42,9 @@ type Loader struct {
 
 func NewLoader(limit int, duration time.Duration, opts ...Option) *Loader {
 	l := &Loader{
-		limit: ratelimit.New(limit, ratelimit.Per(duration)),
-
+		limit:        ratelimit.New(limit, ratelimit.Per(duration)),
+		targetPeriod: duration,
+		targetLimit:  limit,
 		// defaults
 		duration:      0,
 		msgSendLimit:  0,
@@ -65,7 +66,7 @@ var ErrDone = errors.New("done")
 func ProcessChannel[T any](
 	ctx context.Context,
 	loader *Loader,
-	load func(ctx context.Context) (T, error), // returns next item
+	load func(ctx context.Context) (T, error),       // returns next item
 	process func(ctx context.Context, data T) error, // does the side effect
 ) error {
 	ctx, cancel := context.WithCancel(ctx)
